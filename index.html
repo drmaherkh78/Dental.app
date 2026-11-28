@@ -2132,15 +2132,32 @@
         renderDentalChart(p);
     }
 
+    function findFeeForTreatmentName(treatmentName) {
+        const clean = String(treatmentName || '').trim();
+        if (!clean || !Array.isArray(db.feeItems)) return null;
+
+        let match = db.feeItems.find(f => String(f.name || '').trim() === clean);
+        if (match) return match;
+
+        match = db.feeItems.find(f =>
+            String(f.name || '').trim().includes(clean) ||
+            clean.includes(String(f.name || '').trim())
+        );
+        return match || null;
+    }
+
     function addTreatmentToSelectedTooth(typeId) {
         if (!selectedToothNum) return;
         const tt = db.treatmentTypes.find(t => t.id === typeId);
         if (!tt) return;
 
         const p = db.patients.find(x => x.uid === activePatientId);
-        const tData = normalizeToothData(p.teeth[selectedToothNum]);
+        if (!p) return;
 
-        if (!tData.items.some(i => i.name === tt.name)) {
+        const tData = normalizeToothData(p.teeth[selectedToothNum]);
+        const alreadyOnTooth = tData.items.some(i => i.name === tt.name);
+
+        if (!alreadyOnTooth) {
             tData.items.push({
                 id: "ti_" + Date.now() + "_" + Math.random().toString(36).slice(2, 5),
                 name: tt.name,
@@ -2149,8 +2166,35 @@
         }
 
         p.teeth[selectedToothNum] = tData;
+
+        const matchedFee = findFeeForTreatmentName(tt.name);
+        const procDesc = `${tt.name} — سن #${selectedToothNum}`;
+        const alreadyInProcedures = (p.procedures || []).some(
+            pr => pr.toothNum === selectedToothNum && pr.desc.startsWith(`${tt.name} — سن #${selectedToothNum}`)
+        );
+
+        if (!alreadyInProcedures) {
+            const cost = matchedFee ? (Number(matchedFee.price) || 0) : 0;
+            const category = (matchedFee && matchedFee.category)
+                ? matchedFee.category
+                : (procedureCategories[1] || "مداواة تحفظية (حشوات)");
+            const noteVal = document.getElementById('te-note')?.value.trim();
+
+            if (!Array.isArray(p.procedures)) p.procedures = [];
+            p.procedures.push({
+                id: "pr_" + Date.now() + "_" + Math.random().toString(36).slice(2, 5),
+                toothNum: selectedToothNum,
+                desc: noteVal ? `${procDesc} (${noteVal})` : procDesc,
+                category,
+                cost,
+                date: document.getElementById('proc-date')?.value || todayStr(),
+                doctor: document.getElementById('proc-doctor')?.value || db.activeDoctor
+            });
+        }
+
         saveDB();
         renderDentalChart(p);
+        renderPatientAccount(p);
         selectTooth(selectedToothNum);
     }
 
