@@ -610,6 +610,16 @@
             cursor: pointer;
         }
 
+        .cloud-status-pill {
+            display: inline-block;
+            padding: 3px 10px;
+            border-radius: 14px;
+            font-size: 0.76rem;
+            font-weight: 700;
+            background: #e2e8f0;
+            color: #1e293b;
+        }
+
         #printable-statement { display: none; }
 
         @media print {
@@ -1143,6 +1153,32 @@
 
         <!-- 5. شاشة الإعدادات -->
         <div id="screen-settings" class="screen">
+
+            <div class="card" style="border-color:var(--primary);">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+                    <h3 style="margin:0; font-size:1rem; color:var(--primary-dark);">☁️ الربط السحابي المعزول (Firebase Realtime Database)</h3>
+                    <span id="cloud-status-badge" class="cloud-status-pill">غير مربوط</span>
+                </div>
+                <p style="font-size:0.78rem; color:var(--text-muted); margin-top:0;">
+                    يُحفظ إعداد السحابة محلياً في متصفح هذا الجهاز فقط ولا يُضمَّن في كود التطبيق الموزّع، لضمان عدم ارتباط أي نسخة أخرى بسحابتك تلقائياً.
+                </p>
+                <div class="grid-2">
+                    <div class="form-group">
+                        <label>رابط قاعدة البيانات (Database URL)</label>
+                        <input type="url" id="cloud-db-url" class="form-control" dir="ltr" style="text-align:left;" placeholder="https://dental-clinic-app-189e4-default-rtdb.firebaseio.com/">
+                    </div>
+                    <div class="form-group">
+                        <label>رمز / مسار الربط الخاص بك (Sync Key)</label>
+                        <input type="password" id="cloud-sync-key" class="form-control" placeholder="أدخل رمزاً سرياً خاصاً بك فقط">
+                    </div>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <button type="button" class="btn btn-sm" onclick="saveIsolatedCloudConfig()">💾 حفظ الربط محلياً</button>
+                    <button type="button" class="btn btn-accent btn-sm" onclick="syncFromCloudNow(true)">🔄 مزامنة الآن</button>
+                    <button type="button" class="btn btn-outline btn-sm" style="color:var(--danger);" onclick="clearIsolatedCloudConfig()">✖ قطع الربط / مسح</button>
+                </div>
+            </div>
+
             <div class="card">
                 <h3 style="margin-top:0; font-size:1rem; color:var(--accent);" id="fee-form-title">💵 قائمة الأسعار ونوع المعالجة (إضافة وتعديل في أي وقت)</h3>
                 <div class="grid-4">
@@ -1270,6 +1306,7 @@
 
     const arabicDays = ["الأحد", "الإثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
     const PRIMARY_STORAGE_KEY = 'dr_maher_clinic_db_v19';
+    const CLOUD_CFG_KEY = 'dr_maher_isolated_cloud_cfg_v1';
 
     function buildTimeSlots10AmTo10Pm() {
         const slots = [];
@@ -1307,13 +1344,199 @@
         feeItems: [...defaultFeeItems],
         doctors: ["د. ماهر خليل"],
         activeDoctor: "د. ماهر خليل",
-        appPassword: ""
+        appPassword: "",
+        updatedAt: 0
     };
 
     let activePatientId = null;
     let selectedToothNum = 11;
     let editingTypeId = null;
     let editingFeeId = null;
+    let isApplyingCloudSnapshot = false;
+
+    /* ===========================
+       الربط السحابي المعزول (Firebase)
+       =========================== */
+    function getIsolatedCloudConfig() {
+        try {
+            const raw = localStorage.getItem(CLOUD_CFG_KEY);
+            if (!raw) return null;
+            const cfg = JSON.parse(raw);
+            if (!cfg || !cfg.dbUrl || !cfg.syncKey) return null;
+            return {
+                dbUrl: String(cfg.dbUrl).trim().replace(/\/+$/, ''),
+                syncKey: String(cfg.syncKey).trim()
+            };
+        } catch (e) {
+            return null;
+        }
+    }
+
+    async function deriveIsolatedNodeId(secretKey) {
+        const clean = String(secretKey).trim();
+        if (window.crypto && window.crypto.subtle && window.TextEncoder) {
+            const buf = new TextEncoder().encode(clean);
+            const digest = await window.crypto.subtle.digest('SHA-256', buf);
+            const hex = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+            return 'clinic_' + hex.slice(0, 24);
+        }
+        let h = 2166136261;
+        for (let i = 0; i < clean.length; i++) {
+            h ^= clean.charCodeAt(i);
+            h = Math.imul(h, 16777619);
+        }
+        return 'clinic_' + (h >>> 0).toString(16);
+    }
+
+    async function getIsolatedEndpointUrl(cfg) {
+        const nodeId = await deriveIsolatedNodeId(cfg.syncKey);
+        return `${cfg.dbUrl}/isolated_clinics/${nodeId}/clinicData.json`;
+    }
+
+    function setCloudStatusBadge(text, bg = '#e2e8f0', color = '#1e293b') {
+        const el = document.getElementById('cloud-status-badge');
+        if (!el) return;
+        el.textContent = text;
+        el.style.background = bg;
+        el.style.color = color;
+    }
+
+    function hydrateIsolatedCloudUI() {
+        const cfg = getIsolatedCloudConfig();
+        const urlEl = document.getElementById('cloud-db-url');
+        const keyEl = document.getElementById('cloud-sync-key');
+        if (cfg) {
+            if (urlEl) urlEl.value = cfg.dbUrl;
+            if (keyEl) keyEl.value = cfg.syncKey;
+            setCloudStatusBadge('مربوط محلياً بهذا الجهاز', '#dcfce7', '#166534');
+        } else {
+            setCloudStatusBadge('غير مربوط', '#e2e8f0', '#1e293b');
+        }
+    }
+
+    async function saveIsolatedCloudConfig() {
+        const urlEl = document.getElementById('cloud-db-url');
+        const keyEl = document.getElementById('cloud-sync-key');
+        const dbUrl = (urlEl ? urlEl.value : '').trim().replace(/\/+$/, '');
+        const syncKey = (keyEl ? keyEl.value : '').trim();
+
+        if (!dbUrl.startsWith('https://')) {
+            alert('يرجى إدخال رابط قاعدة بيانات صحيح يبدأ بـ https://');
+            return;
+        }
+        if (syncKey.length < 4) {
+            alert('يرجى إدخال رمز ربط خاص بك لا يقل عن 4 أحرف أو أرقام.');
+            return;
+        }
+
+        localStorage.setItem(CLOUD_CFG_KEY, JSON.stringify({ dbUrl, syncKey }));
+        setCloudStatusBadge('تم الحفظ محلياً — جارٍ المزامنة...', '#fef9c3', '#854d0e');
+        await syncFromCloudNow(false);
+    }
+
+    function clearIsolatedCloudConfig() {
+        if (!confirm('هل تريد قطع الربط السحابي ومسح الإعدادات من هذا الجهاز فقط؟')) return;
+        localStorage.removeItem(CLOUD_CFG_KEY);
+        const urlEl = document.getElementById('cloud-db-url');
+        const keyEl = document.getElementById('cloud-sync-key');
+        if (urlEl) urlEl.value = '';
+        if (keyEl) keyEl.value = '';
+        setCloudStatusBadge('غير مربوط', '#e2e8f0', '#1e293b');
+    }
+
+    async function pushSnapshotToIsolatedCloud(snapshot) {
+        const cfg = getIsolatedCloudConfig();
+        if (!cfg || isApplyingCloudSnapshot) return;
+        try {
+            const url = await getIsolatedEndpointUrl(cfg);
+            const res = await fetch(url, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(snapshot)
+            });
+            if (res.ok) {
+                setCloudStatusBadge('متزامن مع السحابة', '#dcfce7', '#166534');
+            } else {
+                setCloudStatusBadge('تعذر الرفع للسحابة', '#fee2e2', '#991b1b');
+            }
+        } catch (e) {
+            setCloudStatusBadge('وضع محلي (بدون اتصال)', '#fef3c7', '#92400e');
+        }
+    }
+
+    function applyCloudDataToDB(remoteObj) {
+        isApplyingCloudSnapshot = true;
+        try {
+            db = {
+                ...db,
+                ...remoteObj,
+                patients: Array.isArray(remoteObj.patients) ? remoteObj.patients : db.patients,
+                labOrders: Array.isArray(remoteObj.labOrders) ? remoteObj.labOrders : db.labOrders,
+                generalFinance: Array.isArray(remoteObj.generalFinance) ? remoteObj.generalFinance : db.generalFinance,
+                treatmentTypes: (Array.isArray(remoteObj.treatmentTypes) && remoteObj.treatmentTypes.length) ? remoteObj.treatmentTypes : db.treatmentTypes,
+                feeItems: (Array.isArray(remoteObj.feeItems) && remoteObj.feeItems.length) ? remoteObj.feeItems : db.feeItems,
+                doctors: (Array.isArray(remoteObj.doctors) && remoteObj.doctors.length) ? remoteObj.doctors : db.doctors,
+                updatedAt: Number(remoteObj.updatedAt || Date.now())
+            };
+            localStorage.setItem(PRIMARY_STORAGE_KEY, JSON.stringify(db));
+            populateCategorySelects();
+            updatePasswordUI();
+            renderAll();
+            if (activePatientId) {
+                const p = db.patients.find(x => x.uid === activePatientId);
+                if (p) {
+                    renderPaletteChips();
+                    renderDentalChart(p);
+                    renderPatientAccount(p);
+                    renderPatientPhotos(p);
+                }
+            }
+        } finally {
+            isApplyingCloudSnapshot = false;
+        }
+    }
+
+    async function syncFromCloudNow(showAlertIfUnset = false) {
+        const cfg = getIsolatedCloudConfig();
+        if (!cfg) {
+            setCloudStatusBadge('غير مربوط', '#e2e8f0', '#1e293b');
+            if (showAlertIfUnset) {
+                alert('هذا الجهاز غير مربوط بسحابة بعد. أدخل رابط قاعدة البيانات ورمز الربط الخاص بك أولاً.');
+            }
+            return;
+        }
+
+        try {
+            const url = await getIsolatedEndpointUrl(cfg);
+            const res = await fetch(url, { method: 'GET' });
+            if (!res.ok) {
+                setCloudStatusBadge('خطأ في قراءة السحابة', '#fee2e2', '#991b1b');
+                return;
+            }
+
+            const remoteData = await res.json();
+            const localTs = Number(db.updatedAt || 0);
+
+            if (!remoteData) {
+                if (!db.updatedAt) db.updatedAt = Date.now();
+                localStorage.setItem(PRIMARY_STORAGE_KEY, JSON.stringify(db));
+                await pushSnapshotToIsolatedCloud(db);
+                return;
+            }
+
+            const remoteTs = Number(remoteData.updatedAt || 0);
+            if (remoteTs > localTs) {
+                applyCloudDataToDB(remoteData);
+                setCloudStatusBadge('تم التحديث من السحابة', '#dcfce7', '#166534');
+            } else if (localTs > remoteTs) {
+                await pushSnapshotToIsolatedCloud(db);
+            } else {
+                setCloudStatusBadge('متزامن ومحدّث', '#dcfce7', '#166534');
+            }
+        } catch (e) {
+            setCloudStatusBadge('تعذر الاتصال بالسحابة', '#fef3c7', '#92400e');
+        }
+    }
 
     function todayStr() {
         const d = new Date();
@@ -1405,7 +1628,8 @@
             feeItems: null,
             doctors: null,
             activeDoctor: null,
-            appPassword: ""
+            appPassword: "",
+            updatedAt: 0
         };
 
         const candidateKeys = [];
@@ -1455,6 +1679,9 @@
                     }
                     if (parsed.activeDoctor) merged.activeDoctor = parsed.activeDoctor;
                     if (parsed.appPassword) merged.appPassword = parsed.appPassword;
+                    if (Number(parsed.updatedAt || 0) > merged.updatedAt) {
+                        merged.updatedAt = Number(parsed.updatedAt || 0);
+                    }
                 }
             } catch (e) {}
         });
@@ -1476,10 +1703,11 @@
             })),
             doctors: recovered.doctors || ["د. ماهر خليل"],
             activeDoctor: recovered.activeDoctor || (recovered.doctors ? recovered.doctors[0] : "د. ماهر خليل"),
-            appPassword: recovered.appPassword || ""
+            appPassword: recovered.appPassword || "",
+            updatedAt: recovered.updatedAt || 0
         };
 
-        saveDB();
+        localStorage.setItem(PRIMARY_STORAGE_KEY, JSON.stringify(db));
 
         document.getElementById('proc-date').value = todayStr();
         document.getElementById('pay-date').value = todayStr();
@@ -1489,15 +1717,25 @@
 
         populateCategorySelects();
         populateTimeSelects();
+        hydrateIsolatedCloudUI();
         updatePasswordUI();
         if (db.appPassword) {
             document.getElementById('lock-screen').style.display = 'flex';
         }
         renderAll();
+        if (getIsolatedCloudConfig()) {
+            syncFromCloudNow(false);
+        }
     }
 
     function saveDB() {
+        if (!isApplyingCloudSnapshot) {
+            db.updatedAt = Date.now();
+        }
         localStorage.setItem(PRIMARY_STORAGE_KEY, JSON.stringify(db));
+        if (!isApplyingCloudSnapshot && getIsolatedCloudConfig()) {
+            pushSnapshotToIsolatedCloud(db);
+        }
     }
 
     function renderAll() {
@@ -1511,6 +1749,7 @@
         renderTreatmentTypesSettings();
         renderFeesSettings();
         renderDoctorsSettings();
+        hydrateIsolatedCloudUI();
         if (activePatientId) {
             const p = db.patients.find(x => x.uid === activePatientId);
             if (p) {
